@@ -39,18 +39,35 @@ jobs:
         id: metadata
         uses: dependabot/fetch-metadata@v3
         with:
-          alert-lookup: true
           github-token: "${{ secrets.GITHUB_TOKEN }}"
 
-      - name: Show metadata
-        run: echo "alert-state=$ALERT_STATE update-type=$UPDATE_TYPE"
+      - name: Check for a fixed security alert
+        id: alert
         env:
-          ALERT_STATE: ${{ steps.metadata.outputs.alert-state }}
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGE: ${{ steps.metadata.outputs.dependency-names }}
+          NEW: ${{ steps.metadata.outputs.new-version }}
+        run: |
+          fix=false
+          if [ -n "$PACKAGE" ] && [ -n "$NEW" ]; then
+            patched=$(gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/dependabot/alerts" \
+              -f state=open -f package="$PACKAGE" \
+              --jq '.[].security_vulnerability.first_patched_version.identifier // empty')
+            while IFS= read -r p; do
+              [ -z "$p" ] && continue
+              lowest=$(printf '%s\n' "${p#v}" "${NEW#v}" | sort -V | head -n1)
+              if [ "$lowest" = "${p#v}" ]; then
+                fix=true
+                break
+              fi
+            done <<< "$patched"
+          fi
+          echo "package=$PACKAGE new=$NEW fix=$fix"
+          echo "fix=$fix" >> "$GITHUB_OUTPUT"
 
       - name: Auto-approve security PRs
         if: >-
-          steps.metadata.outputs.alert-state == 'OPEN' &&
+          steps.alert.outputs.fix == 'true' &&
           (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
            steps.metadata.outputs.update-type == 'version-update:semver-minor')
         continue-on-error: true
@@ -60,7 +77,7 @@ jobs:
 
       - name: Enable auto-merge for security PRs
         if: >-
-          steps.metadata.outputs.alert-state == 'OPEN' &&
+          steps.alert.outputs.fix == 'true' &&
           (steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
            steps.metadata.outputs.update-type == 'version-update:semver-minor')
         run: gh pr merge ${{ github.event.pull_request.number }} --auto --squash --repo ${{ github.repository }}
